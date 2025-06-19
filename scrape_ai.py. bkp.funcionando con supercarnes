@@ -1,0 +1,217 @@
+import os
+import time
+import json
+import csv
+import re
+import requests
+from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import NoSuchElementException
+from urllib.parse import urljoin, urlparse
+from webdriver_manager.chrome import ChromeDriverManager
+from dotenv import load_dotenv
+
+load_dotenv()
+
+AI_PROVIDER = os.getenv("AI_PROVIDER", "OPENAI").upper()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+HEADERS = {
+    "Content-Type": "application/json"
+}
+
+MAX_HTML_LENGTH = 15000
+
+
+def sanitize_json_response(text):
+    try:
+        text = text.strip().strip("` ")
+        if text.startswith("json"):
+            text = text[4:].strip()
+        json_match = re.search(r'{\s*"nombre".*?}', text, re.DOTALL)
+        if json_match:
+            return json.loads(json_match.group(0))
+    except Exception as e:
+        print(f"⚠️ Error limpiando JSON: {e}\n{text}")
+    return None
+
+
+def extract_offer_with_openai(html_block, domain):
+    url = "https://api.openai.com/v1/chat/completions"
+    headers = {
+        **HEADERS,
+        "Authorization": f"Bearer {OPENAI_API_KEY}"
+    }
+    model = "gpt-3.5-turbo"
+
+    data = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    f"Eres un experto en scraping web. Tu tarea es analizar fragmentos HTML y extraer información específica sobre una oferta. \n"
+                    f"Requisitos del resultado:\n"
+                    f"1. Devuelve solo un objeto JSON válido.\n"
+                    f"2. El objeto debe tener los campos: nombre, precio, imagen (URL absoluta válida), enlace (URL absoluta válida).\n"
+                    f"3. No inventes datos, no uses 'example.com', 'localhost' ni enlaces genéricos.\n"
+                    f"4. Usa URLs del dominio: {domain}\n"
+                    f"5. No agregues texto adicional, explicaciones ni markdown. Solo el JSON limpio."
+                )
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Extrae una oferta desde el siguiente HTML. Devuelve solo un objeto JSON con los campos: nombre, precio, imagen (URL absoluta y válida), enlace (URL absoluta y válida). Sin explicaciones. Solo el JSON limpio. HTML: '''{}'''".format(html_block)
+                )
+            }
+        ],
+        "temperature": 0.1
+    }
+
+    response = requests.post(url, headers=headers, json=data)
+    if response.status_code == 200:
+        try:
+            content = response.json()["choices"][0]["message"]["content"]
+            return sanitize_json_response(content)
+        except Exception as e:
+            print(f"❌ Error procesando JSON desde OpenAI: {e}")
+            print(response.text)
+            return None
+    else:
+        print(f"❌ Error al contactar OpenAI: {response.status_code} - {response.text}")
+        return None
+
+
+def close_popups(driver):
+    print("🧪 Buscando popups...")
+    try:
+        close_buttons = driver.find_elements(By.XPATH, "//button[contains(text(),'×') or contains(text(),'cerrar') or contains(text(),'Cerrar') or contains(text(),'Close') or contains(@class, 'close')]")
+        for btn in close_buttons:
+            try:
+                btn.click()
+                print("✅ Popup cerrado")
+                time.sleep(1)
+            except:
+                pass
+    except Exception as e:
+        print(f"⚠️ Error cerrando popups: {e}")
+
+
+def page_exists(url):
+    try:
+        r = requests.get(url, timeout=10)
+        return r.status_code == 200 and "No hay productos" not in r.text and "404" not in r.text
+    except:
+        return False
+
+
+def extract_all_pages_html_blocks(url):
+    chrome_options = Options()
+    chrome_options.add_argument("--headless")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+
+    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
+
+    html_blocks = []
+    current_page = 1
+
+    while True:
+        paginated_url = f"{url.split('?')[0]}?page={current_page}"
+        print(f"➡️ Navegando página {current_page}: {paginated_url}")
+        driver.get(paginated_url)
+        time.sleep(15)
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(6)
+        close_popups(driver)
+
+        soup = BeautifulSoup(driver.page_source, "html.parser")
+        containers = soup.find_all(['div', 'li', 'article', 'section'], class_=lambda x: x and any(c in x.lower() for c in ['product', 'item', 'promo', 'card', 'box']))
+
+        page_has_results = False
+
+        for container in containers:
+            text = container.get_text()
+            if ('$' in text or 'B/.' in text) and container.find('img') and container.find('a', href=True):
+                block_html = str(container)
+                if len(block_html) < MAX_HTML_LENGTH:
+                    html_blocks.append(block_html)
+                    page_has_results = True
+
+        current_page += 1
+        next_page_url = f"{url.split('?')[0]}?page={current_page}"
+        if not page_has_results or not page_exists(next_page_url):
+            print("🚫 No hay más páginas disponibles. Fin del scraping.")
+            break
+
+    driver.quit()
+    return html_blocks
+
+
+def save_csv(data, filename):
+    keys = ["nombre", "precio", "imagen", "enlace"]
+    with open(filename, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        for row in data:
+            writer.writerow(row)
+    print(f"✅ Ofertas guardadas en {filename}")
+
+
+def main():
+    url = input("🔗 Ingresa la URL del sitio a analizar: ")
+    print(f"🌐 Analizando sitio: {url}")
+    html_blocks = extract_all_pages_html_blocks(url)
+
+    domain = urlparse(url).netloc.replace("www.", "").split(".")[0]
+    base = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+
+    all_offers = []
+    for i, block in enumerate(html_blocks):
+        print(f"🧩 Procesando bloque {i+1}/{len(html_blocks)}")
+        parsed = extract_offer_with_openai(block, base)
+        if not parsed:
+            continue
+
+        nombre = parsed.get("nombre")
+        precio = parsed.get("precio")
+        imagen = parsed.get("imagen")
+        enlace = parsed.get("enlace")
+
+        if all([nombre, precio, imagen, enlace]) and not any(x in imagen for x in ["example.com", "localhost"]) and not any(x in enlace for x in ["example.com", "localhost"]):
+            all_offers.append({
+                "nombre": nombre.strip(),
+                "precio": precio.strip(),
+                "imagen": imagen.strip(),
+                "enlace": enlace.strip()
+            })
+        else:
+            print(f"⚠️ Oferta incompleta o inválida descartada: {parsed}")
+
+    if all_offers:
+        save_csv(all_offers, f"ofertas_{domain}.csv")
+    else:
+        print("⚠️ No se detectaron ofertas válidas para guardar.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n🛑 Interrupción detectada. Guardando CSV parcial...")
+        if 'all_offers' in globals() and all_offers:
+            domain = "interrumpido"
+            save_csv(all_offers, f"ofertas_{domain}.csv")
+        else:
+            print("⚠️ No había ofertas válidas acumuladas para guardar.")
+        exit(0)
+
+
+
+
+
+

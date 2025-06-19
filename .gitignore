@@ -1,0 +1,18 @@
+# Entornos virtuales
+venv/
+.env
+*.env
+
+# Archivos temporales
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+
+# Archivos generados
+*.csv
+*.xlsx
+
+# Archivos personales
+*.zip
+

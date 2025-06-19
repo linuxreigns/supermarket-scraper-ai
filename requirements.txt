@@ -1,0 +1,9 @@
+requests
+openai
+selenium
+webdriver-manager
+beautifulsoup4
+tqdm
+lxml
+python-dotenv
+
